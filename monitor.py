@@ -8,13 +8,17 @@ FH Monitor — стежить за новими проєктами на Freelanc
   ANTHROPIC_API_KEY  — ключ Claude API (необов'язково: без нього прийде просто список проєктів)
   TG_CHAT_ID         — необов'язково: бот сам знайде твій чат, якщо ти йому щось написав
 """
+import base64
 import html
+import io
 import json
 import os
 import re
 import sys
 import time
+import zipfile
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 import requests
 
@@ -27,6 +31,17 @@ TG_CHAT_ID = os.environ.get("TG_CHAT_ID", "").strip()
 ANTHROPIC_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 
 CFG = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+
+# вкладення (ТЗ), які віддаємо Claude
+ATTACH_URL_RE = re.compile(r"https?://content\.freelancehunt\.com/[^\s\"'<>\\]+")
+MAX_ATTACHMENTS = 3
+MAX_ATTACH_BYTES = 8 * 1024 * 1024        # більші файли не качаємо
+MAX_ATTACH_TEXT = 15000                   # символів тексту з одного docx/txt
+IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+               ".webp": "image/webp", ".gif": "image/gif"}
+TEXT_EXT = {".txt", ".md", ".csv", ".json"}
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
 
 # ---------------- стан (що вже бачили) ----------------
@@ -43,10 +58,13 @@ def save_state(st):
 
 
 # ---------------- Freelancehunt ----------------
+def fh_headers():
+    return {"Authorization": f"Bearer {FH_TOKEN}", "Accept-Language": "uk"}
+
+
 def fetch_projects():
-    headers = {"Authorization": f"Bearer {FH_TOKEN}", "Accept-Language": "uk"}
     params = {"filter[skill_id]": ",".join(str(s) for s in CFG["skill_ids"])}
-    r = requests.get("https://api.freelancehunt.com/v2/projects", headers=headers, params=params, timeout=30)
+    r = requests.get("https://api.freelancehunt.com/v2/projects", headers=fh_headers(), params=params, timeout=30)
     r.raise_for_status()
     out = []
     for item in r.json().get("data", []):
@@ -63,6 +81,7 @@ def fetch_projects():
             "published": a.get("published_at", ""),
             "status": (a.get("status") or {}).get("name", ""),
             "url": ((item.get("links") or {}).get("self") or {}).get("web", ""),
+            "raw": item,
         })
     return out
 
@@ -77,10 +96,101 @@ def hard_excluded(p):
     return None
 
 
+# ---------------- вкладення (ТЗ) ----------------
+def _urls_in(obj):
+    """Усі посилання на content.freelancehunt.com у будь-якій JSON-структурі чи рядку."""
+    s = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
+    return ATTACH_URL_RE.findall(html.unescape(s).replace("\\/", "/"))
+
+
+def find_attachment_urls(p):
+    """Шукає файли проєкту: спершу в API (список + деталі), потім на веб-сторінці проєкту."""
+    urls = _urls_in(p.get("raw", {}))
+    if not urls:
+        try:
+            r = requests.get(f'https://api.freelancehunt.com/v2/projects/{p["id"]}', headers=fh_headers(), timeout=30)
+            if r.ok:
+                urls = _urls_in(r.json())
+        except Exception as ex:
+            print("attach api:", ex)
+    if not urls and p.get("url"):
+        try:
+            r = requests.get(p["url"], headers={"User-Agent": BROWSER_UA, "Accept-Language": "uk"}, timeout=30)
+            if r.ok:
+                urls = _urls_in(r.text)
+        except Exception as ex:
+            print("attach page:", ex)
+    seen, out = set(), []
+    for u in urls:
+        u = u.rstrip(".,);")
+        name = unquote(Path(urlparse(u).path).name)
+        # аватарки, логотипи тощо не з проєкту — пропускаємо
+        if "/project/" not in u or not name or u in seen:
+            continue
+        seen.add(u)
+        out.append((u, name))
+    return out[:MAX_ATTACHMENTS]
+
+
+def docx_text(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        xml = z.read("word/document.xml").decode("utf-8", "ignore")
+    xml = re.sub(r"</w:p>", "\n", xml)
+    xml = re.sub(r"<w:tab/>", "\t", xml)
+    return html.unescape(re.sub(r"<[^>]+>", "", xml))
+
+
+def load_attachments(p):
+    """Повертає (blocks, read_names, unread_names). blocks — контент для Claude."""
+    blocks, read, unread = [], [], []
+    for url, name in find_attachment_urls(p):
+        ext = Path(name).suffix.lower()
+        try:
+            r = requests.get(url, headers={"User-Agent": BROWSER_UA}, timeout=60, stream=True)
+            r.raise_for_status()
+            data = r.raw.read(MAX_ATTACH_BYTES + 1, decode_content=True)
+            if len(data) > MAX_ATTACH_BYTES:
+                unread.append(f"{name} (завеликий)")
+                continue
+            if ext == ".pdf" or data[:5] == b"%PDF-":
+                blocks.append({"type": "document", "title": name, "source": {
+                    "type": "base64", "media_type": "application/pdf",
+                    "data": base64.b64encode(data).decode()}})
+            elif ext in IMAGE_TYPES:
+                if len(data) > 5 * 1024 * 1024:
+                    unread.append(f"{name} (завелике фото)")
+                    continue
+                blocks.append({"type": "image", "source": {
+                    "type": "base64", "media_type": IMAGE_TYPES[ext],
+                    "data": base64.b64encode(data).decode()}})
+            elif ext == ".docx":
+                blocks.append({"type": "text", "text": f"=== Вкладення {name} ===\n{docx_text(data)[:MAX_ATTACH_TEXT]}"})
+            elif ext in TEXT_EXT:
+                blocks.append({"type": "text", "text": f"=== Вкладення {name} ===\n"
+                                                       f"{data.decode('utf-8', 'ignore')[:MAX_ATTACH_TEXT]}"})
+            else:
+                unread.append(f"{name} (формат {ext or '?'} не читаю)")
+                continue
+            read.append(name)
+        except Exception as ex:
+            print(f"attach {name}: {ex}")
+            unread.append(f"{name} (не завантажився)")
+    return blocks, read, unread
+
+
 # ---------------- Claude ----------------
-def ask_claude(p):
-    """Повертає dict: fit(bool), why(str), draft(str), price(str), days(str)."""
-    prompt = f"""Ти допомагаєш фрилансеру вирішити, чи подаватись на проєкт Freelancehunt, і пишеш чернетку відгуку.
+def build_prompt(p, read, unread):
+    if read:
+        att = ("ВКЛАДЕННЯ: замовник додав файли (" + ", ".join(read) + "), вони прикріплені до цього повідомлення. "
+               "Це ТЗ або його частина — читай уважно, обсяг робіт і ціну оцінюй саме за ними, а не лише за коротким описом.")
+        if unread:
+            att += " Ще є файли, які не вдалося прочитати: " + ", ".join(unread) + "."
+    elif unread:
+        att = ("ВКЛАДЕННЯ: у проєкті є файли, які не вдалося прочитати (" + ", ".join(unread) + "). "
+               "Справжній обсяг може бути більшим за опис — врахуй це в ризиках.")
+    else:
+        att = "ВКЛАДЕННЯ: немає."
+    return f"""Ти допомагаєш фрилансеру вирішити, чи подаватись на проєкт Freelancehunt, і пишеш чернетку відгуку.
 
 ПРО ФРИЛАНСЕРА:
 {CFG["profile"]}
@@ -91,21 +201,38 @@ def ask_claude(p):
 Бюджет: {p["budget"]}
 Ставок: {p["bids"]}
 Опис: {p["description"]}
+{att}
 
 Правила оцінки:
 - fit=true лише якщо задача реально по силах цьому фрилансеру і близька до його профілю (AI-боти, Telegram-боти, n8n/Make-автоматизація, інтеграції, RAG, нескладний парсинг).
 - fit=false для: навчання/уроків/курсів, спаму й масових розсилок, накруток, обходу блокувань чи правил платформ, гемблінгу, вейпів, крипти, дорослого контенту, великих веб- або мобільних застосунків без AI, задач, що вимагають досвіду, якого в профілі немає.
 
-Якщо fit=true — напиши відгук мовою замовника (українська, якщо опис українською): 4–6 речень, НЕ довше 900 символів, конкретно по задачі (як саме зробиш, на чому), з посиланням на найдоречніший проєкт портфоліо, без шаблонних фраз «маю великий досвід». Якщо замовник просить щось указати у відгуку — врахуй. Ціна: якщо бюджет вказано — 90–100% від нього (Freelancehunt часто не приймає ставки, суттєво нижчі за бюджет замовника); якщо бюджету немає — реалістична ціна в гривнях. Термін у днях.
+Оцінка обсягу і ціни (ЧЕСНА ЦІНА):
+- Спершу оціни реальний обсяг робіт у днях для однієї людини (з урахуванням ТЗ із вкладень) і реалістичну ринкову ціну в гривнях (орієнтир для цього фрилансера: ~1200–1500 грн за робочий день).
+- Якщо бюджет вказано і він покриває реальний обсяг — ціна 90–100% бюджету (Freelancehunt часто не приймає ставки, суттєво нижчі за бюджет).
+- Якщо реалістична ціна більша за бюджет у 1.5+ раза — став реалістичну ціну, underpriced=true, у price_note коротко поясни чому, а у відгуку чесно й ввічливо скажи, що за такий обсяг бюджет нереальний, і запропонуй розбити роботу на етапи.
+- Якщо бюджету немає — реалістична ціна.
+
+Ризики і залежності:
+- У risks перелічи те, від чого залежить результат, але що не контролює фрилансер: дозволи/перевірки платформ (напр. Meta App Review, Google verification, WhatsApp Business API), платні API чи сервіси, доступи, які має дати замовник, правила платформ (скрапінг, обхід обмежень), неповне ТЗ або нечитані вкладення. Якщо нічого такого немає — порожньо.
+- Якщо такі залежності є, у відгуку чесно згадай найважливішу і НЕ обіцяй жорсткого терміну для того, що залежить від третьої сторони: термін days — лише за свою частину роботи.
+
+Якщо fit=true — напиши відгук мовою замовника (українська, якщо опис українською): 4–8 речень, НЕ довше 1200 символів, конкретно по задачі (як саме зробиш, на чому; якщо є ТЗ — покажи, що прочитав його, назвавши 2–3 ключові вимоги), з посиланням на найдоречніший проєкт портфоліо, без шаблонних фраз «маю великий досвід». Якщо замовник просить щось указати у відгуку — врахуй.
 
 Відповідай ТІЛЬКИ JSON без пояснень:
-{{"fit": true/false, "why": "одне речення українською", "draft": "текст відгуку або порожньо", "price": "сума з валютою або порожньо", "days": "кількість днів або порожньо"}}"""
-    r = requests.post("https://api.anthropic.com/v1/messages", timeout=90, headers={
+{{"fit": true/false, "why": "одне речення українською", "scope_days": "реальний обсяг у днях або порожньо", "underpriced": true/false, "price_note": "чому ціна вища за бюджет або порожньо", "risks": "ризики й залежності одним-двома реченнями або порожньо", "draft": "текст відгуку або порожньо", "price": "сума з валютою або порожньо", "days": "кількість днів або порожньо"}}"""
+
+
+def call_claude(content):
+    r = requests.post("https://api.anthropic.com/v1/messages", timeout=120, headers={
         "x-api-key": ANTHROPIC_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json"},
         json={"model": CFG["claude_model"], "max_tokens": 3000,
-              "messages": [{"role": "user", "content": prompt}]})
+              "messages": [{"role": "user", "content": content}]})
     r.raise_for_status()
-    text = "".join(b.get("text", "") for b in r.json().get("content", []))
+    return "".join(b.get("text", "") for b in r.json().get("content", []))
+
+
+def parse_answer(text):
     m = re.search(r"\{.*\}", text, re.S)
     if m:
         try:
@@ -118,7 +245,33 @@ def ask_claude(p):
         return mm.group(1).replace('\\"', '"').replace("\\n", "\n") if mm else ""
     fit = not re.search(r'"fit"\s*:\s*false', text)
     return {"fit": fit, "why": field("why") or "відповідь Claude розібрано частково",
+            "underpriced": bool(re.search(r'"underpriced"\s*:\s*true', text)),
+            "price_note": field("price_note"), "risks": field("risks"), "scope_days": field("scope_days"),
             "draft": field("draft"), "price": field("price"), "days": field("days")}
+
+
+def ask_claude(p):
+    """Повертає dict: fit, why, draft, price, days, underpriced, price_note, risks, scope_days,
+    а також attach_read / attach_unread — що з вкладень вдалося прочитати."""
+    blocks, read, unread = load_attachments(p)
+    try:
+        text = call_claude(blocks + [{"type": "text", "text": build_prompt(p, read, unread)}])
+    except requests.HTTPError as ex:
+        if not blocks:
+            raise
+        # вкладення не пролізли (розмір, формат) — пробуємо без них, але позначаємо
+        print("claude with attachments failed:", ex)
+        files = [b for b in blocks if b["type"] in ("document", "image")]
+        blocks = [b for b in blocks if b["type"] == "text"]       # текст із docx/txt лишаємо
+        kept = {b["text"].split(" ===", 1)[0].removeprefix("=== Вкладення ") for b in blocks}
+        unread = unread + [f"{n} (Claude не прийняв файл)" for n in read if n not in kept]
+        read = [n for n in read if n in kept]
+        if not files:
+            raise
+        text = call_claude(blocks + [{"type": "text", "text": build_prompt(p, read, unread)}])
+    ai = parse_answer(text)
+    ai["attach_read"], ai["attach_unread"] = read, unread
+    return ai
 
 
 # ---------------- Telegram ----------------
@@ -169,7 +322,17 @@ def fmt(p, ai=None):
              f'🏷 {e(", ".join(p["skills"]))}',
              f'🔗 {e(p["url"])}']
     if ai:
+        if ai.get("attach_read"):
+            lines.append(f'📎 ТЗ прочитано: {e(", ".join(ai["attach_read"]))}')
+        if ai.get("attach_unread"):
+            lines.append(f'⚠️ Є вкладення, які я НЕ прочитав: {e(", ".join(ai["attach_unread"]))} — глянь сам перед ставкою')
         lines.append(f'\n💡 {e(ai.get("why", ""))}')
+        if ai.get("scope_days"):
+            lines.append(f'⏱ Реальний обсяг: ~{e(str(ai["scope_days"]))} дн.')
+        if ai.get("underpriced"):
+            lines.append(f'💸 Бюджет занижений: {e(ai.get("price_note", ""))}')
+        if ai.get("risks"):
+            lines.append(f'🚧 Ризики: {e(ai["risks"])}')
         if ai.get("draft"):
             lines.append(f'\n✍️ <b>Чернетка відгуку</b> (ціна: {e(ai.get("price", ""))}, термін: {e(str(ai.get("days", "")))} дн.):')
             lines.append(f'<code>{e(ai["draft"])}</code>')
