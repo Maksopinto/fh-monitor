@@ -2,8 +2,12 @@
   "skill_ids": [
     180,
     175,
+    190,
     189,
-    22
+    22,
+    39,
+    181,
+    83
   ],
   "claude_model": "claude-sonnet-5-5",
   "exclude_words": [
@@ -21,7 +25,11 @@
     "курс для",
     "навчити мене",
     "масові розсилки",
-    "масова розсилка"
+    "масова розсилка",
+    "pocket option",
+    "бінарн",
+    "бинарн"
   ],
-  "profile": "Максим, Львів. Будує AI-ботів і автоматизації: n8n + Claude/OpenAI, Telegram-боти з AI, RAG (чат по документах), Google Sheets, сповіщення власнику, захист ботів (rate limit, prompt injection). Python (aiogram, asyncpg), PostgreSQL, мережі, кібербезпека. На Freelancehunt ще без відгуків.\nПортфоліо:\n- https://github.com/Maksopinto/AI-Receptionist — AI-адміністратор у Telegram на n8n + Claude: відповідає клієнтам за базою знань, записує заявки в Google Sheets, сповіщає власника, є відео-демо.\n- https://github.com/Maksopinto/DocChat — десктопний RAG-чат по документах (онлайн/офлайн модель).\n- https://github.com/Maksopinto/FamilyBudget — Telegram-бот обліку бюджету з AI-розбором витрат.\n- https://github.com/Maksopinto/DeadlineKeeper — Telegram-бот контролю термінів перевірок працівників: Python + aiogram 3 + PostgreSQL (Docker), ролі керівник/працівник з реєстрацією за номером, автоматичні нагадування 30/7/1 день з підтвердженням, прострочення, AI-розпізнавання фото довідок через Claude. Найдоречніший для ботів з базою даних, ролями, нагадуваннями, обліком."
+  "profile": "Максим, Львів. Будує AI-ботів і автоматизації: n8n + Claude/OpenAI, Telegram-боти з AI, RAG (чат по документах), Google Sheets, сповіщення власнику, захист ботів (rate limit, prompt injection). Python (aiogram, asyncpg), PostgreSQL. Основна робота — інженер з кібербезпеки з 2024: розгортає й налаштовує нові системи, Linux (Ubuntu), Docker, мережі (комутатори, маршрутизатори, MikroTik), моніторинг Zabbix + Grafana, Active Directory, MDM, розслідування інцидентів. Може брати адміністрування й DevOps: деплой на VPS, бекапи, моніторинг, захист серверів. На Freelancehunt ще без відгуків.\nПортфоліо:\n- https://github.com/Maksopinto/AI-Receptionist — AI-адміністратор у Telegram на n8n + Claude: відповідає клієнтам за базою знань, записує заявки в Google Sheets, сповіщає власника, є відео-демо.\n- https://github.com/Maksopinto/DocChat — десктопний RAG-чат по документах (онлайн/офлайн модель).\n- https://github.com/Maksopinto/FamilyBudget — Telegram-бот обліку бюджету з AI-розбором витрат.\n- https://github.com/Maksopinto/DeadlineKeeper — Telegram-бот контролю термінів перевірок працівників: Python + aiogram 3 + PostgreSQL (Docker), ролі керівник/працівник з реєстрацією за номером, автоматичні нагадування 30/7/1 день з підтвердженням, прострочення, AI-розпізнавання фото довідок через Claude. Найдоречніший для ботів з базою даних, ролями, нагадуваннями, обліком.",
+  "hot_bids": 5
 }

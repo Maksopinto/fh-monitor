@@ -204,7 +204,9 @@ def build_prompt(p, read, unread):
 {att}
 
 Правила оцінки:
-- fit=true лише якщо задача реально по силах цьому фрилансеру і близька до його профілю (AI-боти, Telegram-боти, n8n/Make-автоматизація, інтеграції, RAG, нескладний парсинг).
+- fit=true лише якщо задача реально по силах цьому фрилансеру і близька до його профілю: AI-боти, Telegram-боти, n8n/Make-автоматизація, інтеграції, RAG, нескладний парсинг, А ТАКОЖ адміністрування й DevOps (Linux-сервери, Docker, деплой ботів/сервісів на VPS, бекапи, моніторинг Zabbix/Grafana, VPN, базові мережі й MikroTik, SSL/DNS, захист серверів).
+- Для задач з адміністрування/DevOps портфоліо на GitHub немає — посилайся на реальний досвід з профілю (розгортання систем, Zabbix + Grafana, мережі, Docker), не вигадуй проєктів, яких не було.
+- fit=false для адміністрування Windows-домену 1С/ERP, кластерів Kubernetes, великих хмарних міграцій AWS/Azure та фізичних виїздів.
 - fit=false для: навчання/уроків/курсів, спаму й масових розсилок, накруток, обходу блокувань чи правил платформ, гемблінгу, вейпів, крипти, дорослого контенту, великих веб- або мобільних застосунків без AI, задач, що вимагають досвіду, якого в профілі немає.
 
 Оцінка обсягу і ціни (ЧЕСНА ЦІНА):
@@ -317,7 +319,14 @@ def send(chat_id, text):
 
 def fmt(p, ai=None):
     e = html.escape
-    lines = [f'🆕 <b>{e(p["name"])}</b>',
+    lines = []
+    try:
+        bids = int(p["bids"])
+    except (TypeError, ValueError):
+        bids = None
+    if bids is not None and bids <= CFG.get("hot_bids", 5):
+        lines.append(f'⚡ <b>Лише {bids} ставок — відповідай зараз, поки ти серед перших</b>')
+    lines += [f'🆕 <b>{e(p["name"])}</b>',
              f'💰 {e(p["budget"])}  ·  📨 {e(str(p["bids"]))} ставок',
              f'🏷 {e(", ".join(p["skills"]))}',
              f'🔗 {e(p["url"])}']
@@ -359,6 +368,18 @@ def main():
         save_state(st)
         send(chat_id, f"✅ FH Monitor підключено! Стежу за {len(CFG['skill_ids'])} категоріями кожні 10 хвилин. "
                       f"Нові підходящі проєкти приходитимуть сюди.")
+        return
+
+    skills_key = ",".join(str(x) for x in sorted(CFG["skill_ids"]))
+    if st.get("skills_key") != skills_key:
+        # змінився список категорій: старі проєкти з нових категорій не шлемо, лише запам'ятовуємо
+        st["seen"].extend(p["id"] for p in new)
+        had_key = "skills_key" in st or len(st["seen"]) > 0
+        st["skills_key"] = skills_key
+        save_state(st)
+        if had_key:
+            send(chat_id, f"🔄 Оновив категорії: тепер стежу за {len(CFG['skill_ids'])}. "
+                          f"Старі проєкти пропустив, шлю лише нові.")
         return
 
     sent = 0
