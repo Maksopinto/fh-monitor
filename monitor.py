@@ -1,6 +1,7 @@
 """
 FH Monitor — стежить за новими проєктами на Freelancehunt і шле підходящі в Telegram
-разом з чернеткою відгуку від Claude. Запускається GitHub Actions кожні 10 хвилин.
+разом з чернеткою відгуку від Claude. Запускається GitHub Actions кожні 2 хвилини (виклик з cron-job.org).
+Під чернеткою — кнопки «Подати»/«Пропустити»; натискання обробляються на наступному запуску.
 
 Секрети (GitHub → Settings → Secrets and variables → Actions):
   FH_TOKEN           — API-ключ Freelancehunt (freelancehunt.com/my/api2)
@@ -49,11 +50,14 @@ def load_state():
     try:
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
-        return {"seen": [], "chat_id": None, "initialized": False}
+        return {"seen": [], "chat_id": None, "initialized": False, "tg_offset": 0, "pending": {}}
 
 
 def save_state(st):
     st["seen"] = st["seen"][-500:]
+    pend = st.get("pending") or {}
+    if len(pend) > 50:  # зберігаємо лише останні 50 чернеток
+        st["pending"] = dict(list(pend.items())[-50:])
     STATE_FILE.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
 
 
@@ -219,7 +223,7 @@ def build_prompt(p, read, unread):
 - У risks перелічи те, від чого залежить результат, але що не контролює фрилансер: дозволи/перевірки платформ (напр. Meta App Review, Google verification, WhatsApp Business API), платні API чи сервіси, доступи, які має дати замовник, правила платформ (скрапінг, обхід обмежень), неповне ТЗ або нечитані вкладення. Якщо нічого такого немає — порожньо.
 - Якщо такі залежності є, у відгуку чесно згадай найважливішу і НЕ обіцяй жорсткого терміну для того, що залежить від третьої сторони: термін days — лише за свою частину роботи.
 
-Якщо fit=true — напиши відгук мовою замовника (українська, якщо опис українською): 4–8 речень, НЕ довше 1200 символів, конкретно по задачі (як саме зробиш, на чому; якщо є ТЗ — покажи, що прочитав його, назвавши 2–3 ключові вимоги), з посиланням на найдоречніший проєкт портфоліо, без шаблонних фраз «маю великий досвід». Якщо замовник просить щось указати у відгуку — врахуй.
+Якщо fit=true — напиши відгук мовою замовника (українська, якщо опис українською): 3–5 речень, НЕ довше 800 символів, закінчи одним конкретним уточнювальним питанням про задачу замовника, конкретно по задачі (як саме зробиш, на чому; якщо є ТЗ — покажи, що прочитав його, назвавши 2–3 ключові вимоги), з посиланням на найдоречніший проєкт портфоліо, без шаблонних фраз «маю великий досвід». Якщо замовник просить щось указати у відгуку — врахуй.
 
 Відповідай ТІЛЬКИ JSON без пояснень:
 {{"fit": true/false, "why": "одне речення українською", "scope_days": "реальний обсяг у днях або порожньо", "underpriced": true/false, "price_note": "чому ціна вища за бюджет або порожньо", "risks": "ризики й залежності одним-двома реченнями або порожньо", "draft": "текст відгуку або порожньо", "price": "сума з валютою або порожньо", "days": "кількість днів або порожньо"}}"""
@@ -348,6 +352,107 @@ def fmt(p, ai=None):
     return "\n".join(lines)
 
 
+# ---------------- кнопка «Подати» ----------------
+def parse_bid(p, ai):
+    """Сума, валюта, дні для ставки з відповіді Claude. None — якщо розібрати не вдалося."""
+    price = str(ai.get("price") or "")
+    m = re.search(r"\d[\d\s.,]*", price)
+    if not m or not ai.get("draft"):
+        return None
+    amount = int(float(re.sub(r"[\s,]", "", m.group(0)).rstrip(".")))
+    up = price.upper()
+    budget_cur = ((p["raw"].get("attributes") or {}).get("budget") or {}).get("currency") or "UAH"
+    if "USD" in up or "$" in price:
+        cur = "USD"
+    elif "EUR" in up or "€" in price:
+        cur = "EUR"
+    elif "UAH" in up or "ГРН" in up or "₴" in price:
+        cur = "UAH"
+    else:
+        cur = budget_cur
+    note = ""
+    # Freelancehunt часто не приймає ставку, нижчу за бюджет замовника
+    if p.get("budget_amount") and cur == budget_cur and amount < p["budget_amount"]:
+        amount = int(p["budget_amount"])
+        note = "піднято до бюджету замовника"
+    dm = re.search(r"\d+", str(ai.get("days") or ""))
+    days = int(dm.group(0)) if dm else 3
+    return {"amount": amount, "currency": cur, "days": max(days, 1), "comment": ai["draft"],
+            "name": p["name"], "url": p["url"], "note": note}
+
+
+def place_bid(pid, b):
+    body = {"days": b["days"], "budget": {"amount": b["amount"], "currency": b["currency"]},
+            "safe_type": "employer", "comment": b["comment"]}
+    r = requests.post(f"https://api.freelancehunt.com/v2/projects/{pid}/bids", headers=fh_headers(),
+                      json=body, timeout=30)
+    if r.status_code in (200, 201):
+        return True, ""
+    try:
+        j = r.json()
+        err = j.get("error") or j.get("errors") or j
+        msg = json.dumps(err, ensure_ascii=False) if not isinstance(err, str) else err
+    except ValueError:
+        msg = r.text
+    return False, f"HTTP {r.status_code}: {msg[:300]}"
+
+
+def process_buttons(st, chat_id):
+    """Забирає натискання кнопок з Telegram (з минулого запуску) і подає/пропускає ставки."""
+    upd = tg("getUpdates", offset=st.get("tg_offset", 0), timeout=0,
+             allowed_updates=["message", "callback_query"])
+    if not upd.get("ok"):
+        print("getUpdates:", upd.get("description"))
+        return
+    pend = st.setdefault("pending", {})
+    for u in upd.get("result", []):
+        st["tg_offset"] = u["update_id"] + 1
+        cq = u.get("callback_query")
+        if not cq or str((cq.get("message") or {}).get("chat", {}).get("id")) != str(chat_id):
+            continue
+        action, _, pid = (cq.get("data") or "").partition(":")
+        msg = cq.get("message") or {}
+        b = pend.pop(pid, None)
+        tg("editMessageReplyMarkup", chat_id=chat_id, message_id=msg.get("message_id"),
+           reply_markup={"inline_keyboard": []})
+        if action == "skip":
+            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Пропущено")
+            continue
+        if not b:
+            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Чернетку вже оброблено")
+            continue
+        try:
+            ok, err = place_bid(pid, b)
+        except Exception as ex:
+            ok, err = False, f"помилка мережі: {ex}"
+        tg("answerCallbackQuery", callback_query_id=cq["id"], text="Подано ✅" if ok else "Помилка ❌")
+        e = html.escape
+        if ok:
+            text = f'✅ Ставку подано: <b>{e(b["name"])}</b>\n{b["amount"]} {b["currency"]}, {b["days"]} дн.'
+            if b.get("note"):
+                text += f'\n(ціну {e(b["note"])})'
+        else:
+            text = (f'❌ Не вдалося подати ставку на <b>{e(b["name"])}</b>\n{e(err)}\n'
+                    f'Подай вручну: {e(b["url"])}')
+        tg("sendMessage", chat_id=chat_id, text=text, parse_mode="HTML",
+           reply_to_message_id=msg.get("message_id"), disable_web_page_preview=True)
+        print("BID", pid, "ok" if ok else err)
+
+
+def send_project(chat_id, text, pid, bid):
+    """Шле картку проєкту; під останнім шматком — кнопки, якщо є готова ставка."""
+    chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)]
+    for n, chunk in enumerate(chunks):
+        data = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True}
+        if bid and n == len(chunks) - 1:
+            label = f'✅ Подати {bid["amount"]} {bid["currency"]} · {bid["days"]} дн.'
+            data["reply_markup"] = {"inline_keyboard": [[
+                {"text": label, "callback_data": f"bid:{pid}"},
+                {"text": "⏭ Пропустити", "callback_data": f"skip:{pid}"}]]}
+        tg("sendMessage", **data)
+        time.sleep(0.5)
+
+
 def main():
     if not FH_TOKEN or not TG_TOKEN:
         sys.exit("Немає FH_TOKEN або TG_TOKEN у секретах.")
@@ -356,6 +461,10 @@ def main():
     if not chat_id:
         save_state(st)
         sys.exit("Не знайшов чат: напиши своєму боту будь-яке повідомлення в Telegram і запусти ще раз.")
+
+    if st.get("initialized"):
+        process_buttons(st, chat_id)
+        save_state(st)  # одразу фіксуємо оброблені натискання, щоб не подати ставку двічі
 
     projects = fetch_projects()
     seen = set(st["seen"])
@@ -366,7 +475,7 @@ def main():
         st["seen"].extend(p["id"] for p in projects)
         st["initialized"] = True
         save_state(st)
-        send(chat_id, f"✅ FH Monitor підключено! Стежу за {len(CFG['skill_ids'])} категоріями кожні 10 хвилин. "
+        send(chat_id, f"✅ FH Monitor підключено! Стежу за {len(CFG['skill_ids'])} категоріями кожні 2 хвилини. "
                       f"Нові підходящі проєкти приходитимуть сюди.")
         return
 
@@ -398,7 +507,15 @@ def main():
             if not ai.get("fit"):
                 print(f'SKIP claude: {p["id"]} {p["name"]} | {ai.get("why", "")}')
                 continue
-        send(chat_id, fmt(p, ai))
+        bid = None
+        if ai and ai.get("draft"):
+            try:
+                bid = parse_bid(p, ai)
+            except Exception as ex:
+                print("parse_bid:", ex)
+        if bid:
+            st.setdefault("pending", {})[p["id"]] = bid
+        send_project(chat_id, fmt(p, ai), p["id"], bid)
         print(f'SENT: {p["id"]} {p["name"]}')
         sent += 1
     save_state(st)
