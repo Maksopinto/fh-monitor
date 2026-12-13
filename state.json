@@ -99,15 +99,7 @@
    "name": "Разработка WhatsApp-бота для рекрутинговой компании",
    "url": "https://freelancehunt.com/project/razrabotka-whatsapp-bota-dlya-rekrutingovoy-kompanii/1669293.html",
    "note": ""
-  },
-  "1669299": {
-   "amount": 16000,
-   "currency": "UAH",
-   "days": 12,
-   "comment": "Вітаю! З опису: аудит прототипу контролера, розгортання на окремому сервері, автономне керування Codex CLI з автовідновленням після зупинок, підтримка кількох проєктів, керування через Telegram і вебінтерфейс. Я інженер з кібербезпеки: щодня працюю з Linux і Docker, пишу Python-ботів (aiogram) з AI на Claude/OpenAI. Підніму все як systemd/Docker-сервіси з watchdog, окремими робочими каталогами для проєктів і сповіщеннями в Telegram; приклад Telegram-керування AI-автоматизацією: https://youtu.be/riD-q-qhG1c. Саме з Codex CLI досвід у мене поки обмежений, тож закладаю час на вивчення. Орієнтовно 12 днів і ~16 000 грн, остаточно після ТЗ. Чи прототип уже запускає Codex CLI у неінтерактивному режимі, чи цю частину треба будувати з нуля?",
-   "name": "Доопрацювання та розгортання системи автономного керування OpenAI Codex",
-   "url": "https://freelancehunt.com/project/doopratsyuvannya-ta-rozgortannya-sistemi-avtonomnogo-keruvannya/1669299.html",
-   "note": ""
   }
- }
+ },
+ "tg_offset": 142665065
 }
