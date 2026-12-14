@@ -41,6 +41,7 @@ MAX_ATTACH_TEXT = 15000                   # символів тексту з о�
 IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".webp": "image/webp", ".gif": "image/gif"}
 TEXT_EXT = {".txt", ".md", ".csv", ".json"}
+FAIL_ALERT_AFTER = 5                      # стільки збоїв Freelancehunt поспіль (~10 хв) — і пишемо в Telegram
 BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 
@@ -66,10 +67,33 @@ def fh_headers():
     return {"Authorization": f"Bearer {FH_TOKEN}", "Accept-Language": "uk"}
 
 
+class FHAuthError(Exception):
+    """Freelancehunt не приймає FH_TOKEN — це не мине саме, треба міняти секрет."""
+
+
+def fh_get(url, params=None, tries=3):
+    """GET до API Freelancehunt з повторами: тимчасові збої (мережа, 429, 5xx) пробуємо ще раз."""
+    for attempt in range(1, tries + 1):
+        try:
+            r = requests.get(url, headers=fh_headers(), params=params, timeout=30)
+        except requests.RequestException as ex:
+            err = f"мережа: {ex}"
+        else:
+            if r.status_code in (401, 403):
+                raise FHAuthError(f"HTTP {r.status_code}: {r.text[:200]}")
+            if r.status_code != 429 and r.status_code < 500:
+                r.raise_for_status()
+                return r
+            err = f"HTTP {r.status_code}"
+        print(f"Freelancehunt, спроба {attempt}/{tries}: {err}")
+        if attempt < tries:
+            time.sleep(5 * attempt)
+    raise RuntimeError(f"Freelancehunt недоступний після {tries} спроб ({err})")
+
+
 def fetch_projects():
     params = {"filter[skill_id]": ",".join(str(s) for s in CFG["skill_ids"])}
-    r = requests.get("https://api.freelancehunt.com/v2/projects", headers=fh_headers(), params=params, timeout=30)
-    r.raise_for_status()
+    r = fh_get("https://api.freelancehunt.com/v2/projects", params=params)
     out = []
     for item in r.json().get("data", []):
         a = item.get("attributes", {})
@@ -282,7 +306,16 @@ def ask_claude(p):
 
 # ---------------- Telegram ----------------
 def tg(method, **data):
-    r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=data, timeout=30)
+    """Виклик Telegram Bot API. Мережеві збої (обрив з'єднання) пробуємо ще двічі й не валимо запуск."""
+    for attempt in range(1, 4):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/{method}", json=data, timeout=30)
+            break
+        except requests.RequestException as ex:
+            print(f"Telegram {method}, спроба {attempt}/3: мережа: {ex}")
+            if attempt == 3:
+                return {"ok": False, "description": f"мережа: {ex}"}
+            time.sleep(3 * attempt)
     try:
         return r.json()
     except ValueError:
@@ -466,7 +499,25 @@ def main():
         process_buttons(st, chat_id)
         save_state(st)  # одразу фіксуємо оброблені натискання, щоб не подати ставку двічі
 
-    projects = fetch_projects()
+    try:
+        projects = fetch_projects()
+    except FHAuthError as ex:
+        save_state(st)
+        send(chat_id, f"⛔ FH Monitor: Freelancehunt не приймає FH_TOKEN ({html.escape(str(ex)[:120])}). "
+                      f"Онови секрет FH_TOKEN у GitHub.")
+        sys.exit(f"FH_TOKEN не працює: {ex}")
+    except Exception as ex:
+        # тимчасовий збій: запуск не валимо, наступний (через 2 хв) спробує знову
+        st["fail_streak"] = st.get("fail_streak", 0) + 1
+        print(f"::warning::Freelancehunt тимчасово недоступний ({st['fail_streak']} раз поспіль): {ex}")
+        if st["fail_streak"] == FAIL_ALERT_AFTER:
+            send(chat_id, f"⚠️ FH Monitor: Freelancehunt не відповідає вже {FAIL_ALERT_AFTER} запусків поспіль "
+                          f"({html.escape(str(ex)[:120])}). Продовжую пробувати.")
+        save_state(st)
+        return
+    if st.get("fail_streak", 0) >= FAIL_ALERT_AFTER:
+        send(chat_id, "✅ FH Monitor: Freelancehunt знову відповідає, стежу далі.")
+    st.pop("fail_streak", None)
     seen = set(st["seen"])
     new = [p for p in projects if p["id"] not in seen]
 
