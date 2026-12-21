@@ -133,6 +133,8 @@ def fetch_page(p):
                 r = requests.get(p["url"], headers={"User-Agent": BROWSER_UA, "Accept-Language": "uk"}, timeout=30)
                 if r.ok and "/profile/login" not in r.url:
                     p["page_html"] = r.text
+                print(f'page: HTTP {r.status_code}, len={len(r.text)}, login={"/profile/login" in r.url}, '
+                      f'bids_in_html={r.text.count("id=\"bid-")}')
             except Exception as ex:
                 print("page:", ex)
     return p["page_html"]
