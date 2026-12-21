@@ -170,7 +170,10 @@ def competition(p):
     Джерела: API (кількість, переможець, ціни відкритих ставок) + сторінка проєкту (рейтинги)."""
     c = {"total": None, "amounts": [], "days": [], "ratings": [], "winner": False, "ok": False}
     try:
-        r = fh_get(f'https://api.freelancehunt.com/v2/projects/{p["id"]}/bids', tries=2)
+        # не через fh_get: 403 тут може означати «чужі ставки не показуємо», а не зламаний токен
+        r = requests.get(f'https://api.freelancehunt.com/v2/projects/{p["id"]}/bids', headers=fh_headers(), timeout=30)
+        if not r.ok:
+            raise RuntimeError(f"HTTP {r.status_code}")
         data = r.json().get("data", [])
         c["total"], c["ok"] = len(data), True
         for b in data:
@@ -182,8 +185,6 @@ def competition(p):
                 c["amounts"].append(float(amt))
             if a.get("days"):
                 c["days"].append(float(a["days"]))
-    except FHAuthError:
-        raise
     except Exception as ex:
         print("bids api:", ex)
     page_bids = parse_page_bids(fetch_page(p))
@@ -731,8 +732,6 @@ def main():
             continue
         try:
             comp = competition(p)
-        except FHAuthError:
-            raise
         except Exception as ex:
             comp = None
             print("competition:", ex)
