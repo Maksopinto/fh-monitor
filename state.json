@@ -133,18 +133,6 @@
  "chat_id": "1144220535",
  "initialized": true,
  "skills_key": "22,39,83,175,180,181,189,190",
- "pending": {
-  "1670383": {
-   "amount": 3000,
-   "currency": "UAH",
-   "days": 5,
-   "comment": "Здравствуйте! Задача: AI-консультант в WhatsApp, который по данным бизнеса сам ведёт диалог без жёсткого скрипта, работает с возражениями и подводит к покупке. Сделаю на n8n + Claude: данные подключаю как базу знаний (RAG), в промпте — логика продаж и возражений, заявки — в Google Sheets/CRM, владельцу — уведомление о горячем лиде. Кейс — AI-администратор в Telegram с той же логикой (база знаний, заявки, уведомления): https://youtu.be/gqQo3t0lq-8. Условия: 3000 грн, 5 дней на мою часть; сроки подключения WhatsApp Business API зависят от верификации Meta/провайдера. Вы уже используете WhatsApp Business API или провайдера (Wazzup, 360dialog)?",
-   "name": "Настроить ИИ-агента Whatsapp (онлайн-консультант)",
-   "url": "https://freelancehunt.com/project/nastroit-ii-agenta-whatsapp-onlayn-konsultant/1670383.html",
-   "note": "",
-   "ts": 1797860795,
-   "msg_id": 53
-  }
- },
+ "pending": {},
  "tg_offset": 142665066
 }
