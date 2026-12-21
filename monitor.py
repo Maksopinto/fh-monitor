@@ -2,6 +2,8 @@
 FH Monitor — стежить за новими проєктами на Freelancehunt і шле підходящі в Telegram
 разом з чернеткою відгуку від Claude. Запускається GitHub Actions кожні 2 хвилини (виклик з cron-job.org).
 Під чернеткою — кнопки «Подати»/«Пропустити»; натискання обробляються на наступному запуску.
+Перед чернеткою — аналіз конкурентів (кількість ставок, ціни, рейтинги, чи обрано виконавця) і глибокий
+розбір задачі; ціна не вища за бюджет; чернетки старші за pending_ttl_hours гаснуть.
 
 Секрети (GitHub → Settings → Secrets and variables → Actions):
   FH_TOKEN           — API-ключ Freelancehunt (freelancehunt.com/my/api2)
@@ -114,6 +116,129 @@ def fetch_projects():
     return out
 
 
+def _median(xs):
+    xs = sorted(xs)
+    if not xs:
+        return None
+    n = len(xs)
+    return xs[n // 2] if n % 2 else (xs[n // 2 - 1] + xs[n // 2]) / 2
+
+
+def fetch_page(p):
+    """HTML сторінки проєкту без логіну (кешуємо в p, щоб не качати двічі)."""
+    if "page_html" not in p:
+        p["page_html"] = ""
+        if p.get("url"):
+            try:
+                r = requests.get(p["url"], headers={"User-Agent": BROWSER_UA, "Accept-Language": "uk"}, timeout=30)
+                if r.ok and "/profile/login" not in r.url:
+                    p["page_html"] = r.text
+            except Exception as ex:
+                print("page:", ex)
+    return p["page_html"]
+
+
+BID_ARTICLE_RE = re.compile(r'<article\b[^>]*\bid="bid-\d+"[^>]*>', re.S)
+
+
+def _attr(tag, name):
+    m = re.search(rf'\bdata-{name}="([^"]*)"', tag)
+    return m.group(1) if m else None
+
+
+def parse_page_bids(page):
+    """Ставки з веб-сторінки: сума, дні, рейтинг автора, переможець. Видно лише на відкритих проєктах."""
+    def num(tag, key):
+        v = _attr(tag, key)
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    out = []
+    found = list(BID_ARTICLE_RE.finditer(page or ""))
+    for i, m in enumerate(found):
+        end = found[i + 1].start() if i + 1 < len(found) else len(page)
+        tag, body = m.group(0), page[m.start():end]
+        out.append({"amount": num(tag, "amount"), "days": num(tag, "days"), "rating": num(tag, "rating"),
+                    "winner": "badge--bid-winner" in body})
+    return out
+
+
+def competition(p):
+    """Аналіз конкурентів: скільки ставок, які ціни/терміни, рейтинги, чи вже є переможець.
+    Джерела: API (кількість, переможець, ціни відкритих ставок) + сторінка проєкту (рейтинги)."""
+    c = {"total": None, "amounts": [], "days": [], "ratings": [], "winner": False, "ok": False}
+    try:
+        r = fh_get(f'https://api.freelancehunt.com/v2/projects/{p["id"]}/bids', tries=2)
+        data = r.json().get("data", [])
+        c["total"], c["ok"] = len(data), True
+        for b in data:
+            a = b.get("attributes") or {}
+            if a.get("is_winner"):
+                c["winner"] = True
+            amt = (a.get("budget") or {}).get("amount")
+            if amt and not a.get("is_hidden"):
+                c["amounts"].append(float(amt))
+            if a.get("days"):
+                c["days"].append(float(a["days"]))
+    except FHAuthError:
+        raise
+    except Exception as ex:
+        print("bids api:", ex)
+    page_bids = parse_page_bids(fetch_page(p))
+    if page_bids:
+        c["ok"] = True
+        c["ratings"] = [b["rating"] for b in page_bids if b["rating"] is not None]
+        c["winner"] = c["winner"] or any(b["winner"] for b in page_bids)
+        if not c["amounts"]:
+            c["amounts"] = [b["amount"] for b in page_bids if b["amount"]]
+        if not c["days"]:
+            c["days"] = [b["days"] for b in page_bids if b["days"]]
+        if c["total"] is None:
+            c["total"] = len(page_bids)
+    if c["total"] is None:
+        try:
+            c["total"] = int(p["bids"])
+        except (TypeError, ValueError):
+            pass
+    c["median"] = _median(c["amounts"])
+    c["min"] = min(c["amounts"]) if c["amounts"] else None
+    c["median_days"] = _median(c["days"])
+    c["top_ratings"] = sorted(c["ratings"], reverse=True)[:5]
+    return c
+
+
+def comp_text(c, budget_amount):
+    """Короткий опис конкуренції для Claude і для картки в Telegram."""
+    if not c or not c.get("ok"):
+        return "дані про конкурентів недоступні"
+    parts = [f'ставок: {c["total"]}']
+    if c["median"] is not None:
+        parts.append(f'ціни: мін {c["min"]:.0f}, медіана {c["median"]:.0f}')
+        if budget_amount:
+            at_or_below = sum(1 for a in c["amounts"] if a <= budget_amount)
+            parts.append(f'{at_or_below}/{len(c["amounts"])} ставлять ≤ бюджету')
+    if c["median_days"] is not None:
+        parts.append(f'медіана термінів {c["median_days"]:.0f} дн.')
+    if c["top_ratings"]:
+        parts.append("топ-рейтинги " + ", ".join(f"{x:.0f}" for x in c["top_ratings"]))
+    if c["winner"]:
+        parts.append("ВИКОНАВЦЯ ВЖЕ ОБРАНО")
+    return "; ".join(parts)
+
+
+def comp_skip_reason(c):
+    """Причина не слати проєкт через конкуренцію, або None."""
+    if not c or not c.get("ok"):
+        return None
+    if c["winner"]:
+        return "виконавця вже обрано"
+    if c["total"] is not None and c["total"] > CFG.get("max_bids", 25):
+        return f'забагато ставок ({c["total"]})'
+    return None
+
+
 def hard_excluded(p):
     """Повертає стоп-слово, через яке проєкт відкинуто, або None.
     Слово шукаємо лише з початку слова: «крипт» ловить «криптовалюту», але не «скрипт»."""
@@ -141,13 +266,8 @@ def find_attachment_urls(p):
                 urls = _urls_in(r.json())
         except Exception as ex:
             print("attach api:", ex)
-    if not urls and p.get("url"):
-        try:
-            r = requests.get(p["url"], headers={"User-Agent": BROWSER_UA, "Accept-Language": "uk"}, timeout=30)
-            if r.ok:
-                urls = _urls_in(r.text)
-        except Exception as ex:
-            print("attach page:", ex)
+    if not urls:
+        urls = _urls_in(fetch_page(p))
     seen, out = set(), []
     for u in urls:
         u = u.rstrip(".,);")
@@ -207,7 +327,7 @@ def load_attachments(p):
 
 
 # ---------------- Claude ----------------
-def build_prompt(p, read, unread):
+def build_prompt(p, read, unread, comp=""):
     if read:
         att = ("ВКЛАДЕННЯ: замовник додав файли (" + ", ".join(read) + "), вони прикріплені до цього повідомлення. "
                "Це ТЗ або його частина — читай уважно, обсяг робіт і ціну оцінюй саме за ними, а не лише за коротким описом.")
@@ -228,8 +348,11 @@ def build_prompt(p, read, unread):
 Навички: {", ".join(p["skills"])}
 Бюджет: {p["budget"]}
 Ставок: {p["bids"]}
+Конкуренти: {comp or "дані недоступні"}
 Опис: {p["description"]}
 {att}
+
+СИТУАЦІЯ ФРИЛАНСЕРА: на Freelancehunt у нього 0 відгуків. Аналіз його ~30 програних ставок показав: переможці ставлять рівно бюджет або нижче, подаються в перші хвилини, пишуть коротко й по суті задачі. Головна мета зараз — перший відгук, а не максимальна ціна.
 
 Правила оцінки:
 - fit=true лише якщо задача реально по силах цьому фрилансеру і близька до його профілю: AI-боти, Telegram-боти, n8n/Make-автоматизація, інтеграції, RAG, нескладний парсинг, А ТАКОЖ адміністрування й DevOps (Linux-сервери, Docker, деплой ботів/сервісів на VPS, бекапи, моніторинг Zabbix/Grafana, VPN, базові мережі й MikroTik, SSL/DNS, захист серверів).
@@ -237,11 +360,21 @@ def build_prompt(p, read, unread):
 - fit=false для адміністрування Windows-домену 1С/ERP, кластерів Kubernetes, великих хмарних міграцій AWS/Azure та фізичних виїздів.
 - fit=false для: навчання/уроків/курсів, спаму й масових розсилок, накруток, обходу блокувань чи правил платформ, гемблінгу, вейпів, крипти, дорослого контенту, великих веб- або мобільних застосунків без AI, задач, що вимагають досвіду, якого в профілі немає.
 
-Оцінка обсягу і ціни (ЧЕСНА ЦІНА):
-- Спершу оціни реальний обсяг робіт у днях для однієї людини (з урахуванням ТЗ із вкладень) і реалістичну ринкову ціну в гривнях (орієнтир для цього фрилансера: ~1200–1500 грн за робочий день).
-- Якщо бюджет вказано і він покриває реальний обсяг — ціна 90–100% бюджету (Freelancehunt часто не приймає ставки, суттєво нижчі за бюджет).
-- Якщо реалістична ціна більша за бюджет у 1.5+ раза — став реалістичну ціну, underpriced=true, у price_note коротко поясни чому, а у відгуку чесно й ввічливо скажи, що за такий обсяг бюджет нереальний, і запропонуй розбити роботу на етапи.
-- Якщо бюджету немає — реалістична ціна.
+Глибокий аналіз задачі (заповни analysis):
+- Що саме треба зробити: 2–4 ключові вимоги своїми словами.
+- Приховані складнощі: що в описі звучить просто, але насправді забере час (інтеграції, доступи, якість даних, масштаб).
+- Що незрозуміло в ТЗ і що треба уточнити в замовника.
+
+Оцінка шансів (win_chance: high/medium/low, win_note — чому):
+- Враховуй кількість ставок, рейтинги конкурентів (у фрилансера 0 відгуків), чи підходить задача під портфоліо, чи вистачає бюджету.
+- Якщо конкурентів уже багато й у них високі рейтинги, а задача не унікально під профіль — low.
+
+Ціна і термін:
+- Оціни реальний обсяг у днях для однієї людини (scope_days) з урахуванням ТЗ і вкладень.
+- Якщо бюджет вказано — ціна рівно бюджет (вище не став ніколи: так не виграють, а нижче біржа часто не приймає).
+- Якщо реальний обсяг явно більший, ніж покриває бюджет (орієнтир ~1200–1500 грн за робочий день) — underpriced=true, у price_note поясни коротко, а у відгуку запропонуй ПЕРШИЙ ЕТАП у межах бюджету (назви, що саме в нього входить) і решту окремим етапом. Ціну не піднімай.
+- Якщо бюджету немає — орієнтуйся на медіану цін конкурентів (трохи нижче за неї), а якщо даних немає — на реальний обсяг.
+- Термін — не довший за медіану термінів конкурентів, якщо це реально.
 
 Ризики і залежності:
 - У risks перелічи те, від чого залежить результат, але що не контролює фрилансер: дозволи/перевірки платформ (напр. Meta App Review, Google verification, WhatsApp Business API), платні API чи сервіси, доступи, які має дати замовник, правила платформ (скрапінг, обхід обмежень), неповне ТЗ або нечитані вкладення. Якщо нічого такого немає — порожньо.
@@ -250,7 +383,7 @@ def build_prompt(p, read, unread):
 Якщо fit=true — напиши відгук мовою замовника (українська, якщо опис українською): 3–5 речень, НЕ довше 800 символів, закінчи одним конкретним уточнювальним питанням про задачу замовника, конкретно по задачі (як саме зробиш, на чому; якщо є ТЗ — покажи, що прочитав його, назвавши 2–3 ключові вимоги), з посиланням на найдоречніший проєкт портфоліо, без шаблонних фраз «маю великий досвід». Якщо замовник просить щось указати у відгуку — врахуй.
 
 Відповідай ТІЛЬКИ JSON без пояснень:
-{{"fit": true/false, "why": "одне речення українською", "scope_days": "реальний обсяг у днях або порожньо", "underpriced": true/false, "price_note": "чому ціна вища за бюджет або порожньо", "risks": "ризики й залежності одним-двома реченнями або порожньо", "draft": "текст відгуку або порожньо", "price": "сума з валютою або порожньо", "days": "кількість днів або порожньо"}}"""
+{{"fit": true/false, "why": "одне речення українською", "analysis": "глибокий аналіз задачі: вимоги, приховані складнощі, що уточнити (3–5 коротких пунктів через ' • ')", "win_chance": "high/medium/low", "win_note": "чому такі шанси, одним реченням", "scope_days": "реальний обсяг у днях або порожньо", "underpriced": true/false, "price_note": "чому ціна вища за бюджет або порожньо", "risks": "ризики й залежності одним-двома реченнями або порожньо", "draft": "текст відгуку або порожньо", "price": "сума з валютою або порожньо", "days": "кількість днів або порожньо"}}"""
 
 
 def call_claude(content):
@@ -275,17 +408,18 @@ def parse_answer(text):
         return mm.group(1).replace('\\"', '"').replace("\\n", "\n") if mm else ""
     fit = not re.search(r'"fit"\s*:\s*false', text)
     return {"fit": fit, "why": field("why") or "відповідь Claude розібрано частково",
+            "analysis": field("analysis"), "win_chance": field("win_chance"), "win_note": field("win_note"),
             "underpriced": bool(re.search(r'"underpriced"\s*:\s*true', text)),
             "price_note": field("price_note"), "risks": field("risks"), "scope_days": field("scope_days"),
             "draft": field("draft"), "price": field("price"), "days": field("days")}
 
 
-def ask_claude(p):
+def ask_claude(p, comp=""):
     """Повертає dict: fit, why, draft, price, days, underpriced, price_note, risks, scope_days,
     а також attach_read / attach_unread — що з вкладень вдалося прочитати."""
     blocks, read, unread = load_attachments(p)
     try:
-        text = call_claude(blocks + [{"type": "text", "text": build_prompt(p, read, unread)}])
+        text = call_claude(blocks + [{"type": "text", "text": build_prompt(p, read, unread, comp)}])
     except requests.HTTPError as ex:
         if not blocks:
             raise
@@ -298,7 +432,7 @@ def ask_claude(p):
         read = [n for n in read if n in kept]
         if not files:
             raise
-        text = call_claude(blocks + [{"type": "text", "text": build_prompt(p, read, unread)}])
+        text = call_claude(blocks + [{"type": "text", "text": build_prompt(p, read, unread, comp)}])
     ai = parse_answer(text)
     ai["attach_read"], ai["attach_unread"] = read, unread
     return ai
@@ -354,7 +488,10 @@ def send(chat_id, text):
         time.sleep(0.5)
 
 
-def fmt(p, ai=None):
+WIN_ICON = {"high": "🟢 високі", "medium": "🟡 середні", "low": "🔴 низькі"}
+
+
+def fmt(p, ai=None, comp=None):
     e = html.escape
     lines = []
     try:
@@ -367,12 +504,19 @@ def fmt(p, ai=None):
              f'💰 {e(p["budget"])}  ·  📨 {e(str(p["bids"]))} ставок',
              f'🏷 {e(", ".join(p["skills"]))}',
              f'🔗 {e(p["url"])}']
+    if comp and comp.get("ok"):
+        lines.append(f'🥊 Конкуренти: {e(comp_text(comp, p.get("budget_amount")))}')
     if ai:
         if ai.get("attach_read"):
             lines.append(f'📎 ТЗ прочитано: {e(", ".join(ai["attach_read"]))}')
         if ai.get("attach_unread"):
             lines.append(f'⚠️ Є вкладення, які я НЕ прочитав: {e(", ".join(ai["attach_unread"]))} — глянь сам перед ставкою')
         lines.append(f'\n💡 {e(ai.get("why", ""))}')
+        wc = str(ai.get("win_chance") or "").strip().lower()
+        if wc in WIN_ICON:
+            lines.append(f'🎯 Шанси: {WIN_ICON[wc]} — {e(ai.get("win_note", ""))}')
+        if ai.get("analysis"):
+            lines.append(f'🔍 Аналіз: {e(ai["analysis"])}')
         if ai.get("scope_days"):
             lines.append(f'⏱ Реальний обсяг: ~{e(str(ai["scope_days"]))} дн.')
         if ai.get("underpriced"):
@@ -408,10 +552,14 @@ def parse_bid(p, ai):
     if p.get("budget_amount") and cur == budget_cur and amount < p["budget_amount"]:
         amount = int(p["budget_amount"])
         note = "піднято до бюджету замовника"
+    # поки немає відгуків — вище бюджету не ставимо: переможці ставлять бюджет або нижче
+    if p.get("budget_amount") and cur == budget_cur and amount > p["budget_amount"]:
+        amount = int(p["budget_amount"])
+        note = "знижено до бюджету замовника"
     dm = re.search(r"\d+", str(ai.get("days") or ""))
     days = int(dm.group(0)) if dm else 3
     return {"amount": amount, "currency": cur, "days": max(days, 1), "comment": ai["draft"],
-            "name": p["name"], "url": p["url"], "note": note}
+            "name": p["name"], "url": p["url"], "note": note, "ts": int(time.time())}
 
 
 def place_bid(pid, b):
@@ -452,7 +600,20 @@ def process_buttons(st, chat_id):
             tg("answerCallbackQuery", callback_query_id=cq["id"], text="Пропущено")
             continue
         if not b:
-            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Чернетку вже оброблено")
+            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Чернетку вже оброблено або протерміновано")
+            continue
+        # перед подачею ще раз дивимось на конкурентів: за цей час могли обрати виконавця
+        try:
+            c = competition({"id": pid, "url": b.get("url", ""), "bids": None})
+            stop = "виконавця вже обрано" if c.get("winner") else None
+        except Exception as ex:
+            c, stop = None, None
+            print("recheck:", ex)
+        if stop:
+            tg("answerCallbackQuery", callback_query_id=cq["id"], text="Не подано: " + stop)
+            tg("sendMessage", chat_id=chat_id, reply_to_message_id=msg.get("message_id"),
+               text=f"⛔ Не подав: {stop}. ({comp_text(c, None)})")
+            print("BID", pid, "cancelled:", stop)
             continue
         try:
             ok, err = place_bid(pid, b)
@@ -472,8 +633,24 @@ def process_buttons(st, chat_id):
         print("BID", pid, "ok" if ok else err)
 
 
+def expire_pending(st, chat_id):
+    """Чернетки, старші за pending_ttl_hours, гасимо: переможця на FH обирають за години, стара ставка — мертва.
+    Старі записи без часу (до цієї версії) просто прибираємо."""
+    ttl = CFG.get("pending_ttl_hours", 6) * 3600
+    now = time.time()
+    for pid, b in list((st.get("pending") or {}).items()):
+        if b.get("ts") and now - b["ts"] < ttl:
+            continue
+        st["pending"].pop(pid, None)
+        if b.get("msg_id"):
+            tg("editMessageReplyMarkup", chat_id=chat_id, message_id=b["msg_id"],
+               reply_markup={"inline_keyboard": [[{"text": "⌛ Протерміновано", "callback_data": f"skip:{pid}"}]]})
+        print("EXPIRED", pid)
+
+
 def send_project(chat_id, text, pid, bid):
-    """Шле картку проєкту; під останнім шматком — кнопки, якщо є готова ставка."""
+    """Шле картку проєкту; під останнім шматком — кнопки, якщо є готова ставка. Повертає message_id останнього шматка."""
+    msg_id = None
     chunks = [text[i:i + 3900] for i in range(0, len(text), 3900)]
     for n, chunk in enumerate(chunks):
         data = {"chat_id": chat_id, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True}
@@ -482,8 +659,10 @@ def send_project(chat_id, text, pid, bid):
             data["reply_markup"] = {"inline_keyboard": [[
                 {"text": label, "callback_data": f"bid:{pid}"},
                 {"text": "⏭ Пропустити", "callback_data": f"skip:{pid}"}]]}
-        tg("sendMessage", **data)
+        res = tg("sendMessage", **data)
+        msg_id = (res.get("result") or {}).get("message_id") or msg_id
         time.sleep(0.5)
+    return msg_id
 
 
 def main():
@@ -497,6 +676,7 @@ def main():
 
     if st.get("initialized"):
         process_buttons(st, chat_id)
+        expire_pending(st, chat_id)
         save_state(st)  # одразу фіксуємо оброблені натискання, щоб не подати ставку двічі
 
     try:
@@ -549,10 +729,23 @@ def main():
         if bad:
             print(f'SKIP stop-word "{bad}": {p["id"]} {p["name"]}')
             continue
+        try:
+            comp = competition(p)
+        except FHAuthError:
+            raise
+        except Exception as ex:
+            comp = None
+            print("competition:", ex)
+        why_not = comp_skip_reason(comp)
+        if why_not:
+            print(f'SKIP competition "{why_not}": {p["id"]} {p["name"]}')
+            continue
+        comp_str = comp_text(comp, p.get("budget_amount"))
+        print(f'COMP {p["id"]}: {comp_str}')
         ai = None
         if ANTHROPIC_KEY:
             try:
-                ai = ask_claude(p)
+                ai = ask_claude(p, comp_str)
             except Exception as ex:
                 ai = {"fit": True, "why": f"Claude недоступний ({str(ex)[:80]}), перевір сам."}
             if not ai.get("fit"):
@@ -564,9 +757,10 @@ def main():
                 bid = parse_bid(p, ai)
             except Exception as ex:
                 print("parse_bid:", ex)
+        msg_id = send_project(chat_id, fmt(p, ai, comp), p["id"], bid)
         if bid:
+            bid["msg_id"] = msg_id
             st.setdefault("pending", {})[p["id"]] = bid
-        send_project(chat_id, fmt(p, ai), p["id"], bid)
         print(f'SENT: {p["id"]} {p["name"]}')
         sent += 1
     save_state(st)
