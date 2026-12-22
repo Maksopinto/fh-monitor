@@ -9,11 +9,7 @@
     181,
     83
   ],
-<<<<<<< HEAD
   "claude_model": "claude-sonnet-5-6",
-=======
-  "claude_model": "claude-sonnet-5-5",
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
   "exclude_words": [
     "вейп",
     "жиж",

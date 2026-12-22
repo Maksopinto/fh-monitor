@@ -133,11 +133,8 @@ def fetch_page(p):
                 r = requests.get(p["url"], headers={"User-Agent": BROWSER_UA, "Accept-Language": "uk"}, timeout=30)
                 if r.ok and "/profile/login" not in r.url:
                     p["page_html"] = r.text
-<<<<<<< HEAD
                 print(f'page: HTTP {r.status_code}, len={len(r.text)}, login={"/profile/login" in r.url}, '
                       f'bids_in_html={r.text.count("id=\"bid-")}')
-=======
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
             except Exception as ex:
                 print("page:", ex)
     return p["page_html"]
@@ -175,14 +172,10 @@ def competition(p):
     Джерела: API (кількість, переможець, ціни відкритих ставок) + сторінка проєкту (рейтинги)."""
     c = {"total": None, "amounts": [], "days": [], "ratings": [], "winner": False, "ok": False}
     try:
-<<<<<<< HEAD
         # не через fh_get: 403 тут може означати «чужі ставки не показуємо», а не зламаний токен
         r = requests.get(f'https://api.freelancehunt.com/v2/projects/{p["id"]}/bids', headers=fh_headers(), timeout=30)
         if not r.ok:
             raise RuntimeError(f"HTTP {r.status_code}")
-=======
-        r = fh_get(f'https://api.freelancehunt.com/v2/projects/{p["id"]}/bids', tries=2)
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
         data = r.json().get("data", [])
         c["total"], c["ok"] = len(data), True
         for b in data:
@@ -194,11 +187,6 @@ def competition(p):
                 c["amounts"].append(float(amt))
             if a.get("days"):
                 c["days"].append(float(a["days"]))
-<<<<<<< HEAD
-=======
-    except FHAuthError:
-        raise
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
     except Exception as ex:
         print("bids api:", ex)
     page_bids = parse_page_bids(fetch_page(p))
@@ -387,18 +375,12 @@ def build_prompt(p, read, unread, comp=""):
 - Якщо конкурентів уже багато й у них високі рейтинги, а задача не унікально під профіль — low.
 
 Ціна і термін:
-<<<<<<< HEAD
 - Фрилансер працює з AI-асистентом (Claude) і пише код у 2–3 рази швидше за звичайного розробника: робочий RAG-чат, Telegram-бот з AI чи n8n-автоматизацію він закривав за 1 повний день. Оцінюй обсяг саме з цією швидкістю.
 - scope_days — повні робочі дні (~8 год) з AI: код + окремо запас на клієнтську частину (очікування доступів, правки, тест на реальних даних замовника, деплой і пояснення) — зазвичай +50–100% до часу коду.
 - evenings — скільки вечорів це займе: він працює лише ввечері ~2–3 години на день, тобто 1 робочий день ≈ 3 вечори.
 - Якщо бюджет вказано — ціна рівно бюджет (вище не став ніколи: так не виграють, а нижче біржа часто не приймає).
 - Зараз він свідомо готовий працювати в мінус заради перших відгуків і портфоліо. Тому якщо реальна вартість (scope_days × ~1200–1500 грн) до ~3× бюджету — бери ВЕСЬ обсяг за бюджет, underpriced=false, у відгуку НЕ згадуй, що бюджет малий.
 - Лише якщо реальна вартість більша за ~3× бюджету — underpriced=true, у price_note поясни коротко, а у відгуку запропонуй ПЕРШИЙ ЕТАП у межах бюджету (назви, що саме в нього входить) і решту окремим етапом. Ціну не піднімай.
-=======
-- Оціни реальний обсяг у днях для однієї людини (scope_days) з урахуванням ТЗ і вкладень.
-- Якщо бюджет вказано — ціна рівно бюджет (вище не став ніколи: так не виграють, а нижче біржа часто не приймає).
-- Якщо реальний обсяг явно більший, ніж покриває бюджет (орієнтир ~1200–1500 грн за робочий день) — underpriced=true, у price_note поясни коротко, а у відгуку запропонуй ПЕРШИЙ ЕТАП у межах бюджету (назви, що саме в нього входить) і решту окремим етапом. Ціну не піднімай.
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
 - Якщо бюджету немає — орієнтуйся на медіану цін конкурентів (трохи нижче за неї), а якщо даних немає — на реальний обсяг.
 - Термін — не довший за медіану термінів конкурентів, якщо це реально.
 
@@ -409,11 +391,7 @@ def build_prompt(p, read, unread, comp=""):
 Якщо fit=true — напиши відгук мовою замовника (українська, якщо опис українською): 3–5 речень, НЕ довше 800 символів, закінчи одним конкретним уточнювальним питанням про задачу замовника, конкретно по задачі (як саме зробиш, на чому; якщо є ТЗ — покажи, що прочитав його, назвавши 2–3 ключові вимоги), з посиланням на найдоречніший проєкт портфоліо, без шаблонних фраз «маю великий досвід». Якщо замовник просить щось указати у відгуку — врахуй.
 
 Відповідай ТІЛЬКИ JSON без пояснень:
-<<<<<<< HEAD
 {{"fit": true/false, "why": "одне речення українською", "analysis": "глибокий аналіз задачі: вимоги, приховані складнощі, що уточнити (3–5 коротких пунктів через ' • ')", "win_chance": "high/medium/low", "win_note": "чому такі шанси, одним реченням", "scope_days": "повні робочі дні з AI разом із клієнтською частиною, або порожньо", "evenings": "скільки його вечорів (по 2–3 год) це займе, або порожньо", "underpriced": true/false, "price_note": "чому ціна вища за бюджет або порожньо", "risks": "ризики й залежності одним-двома реченнями або порожньо", "draft": "текст відгуку або порожньо", "price": "сума з валютою або порожньо", "days": "кількість днів або порожньо"}}"""
-=======
-{{"fit": true/false, "why": "одне речення українською", "analysis": "глибокий аналіз задачі: вимоги, приховані складнощі, що уточнити (3–5 коротких пунктів через ' • ')", "win_chance": "high/medium/low", "win_note": "чому такі шанси, одним реченням", "scope_days": "реальний обсяг у днях або порожньо", "underpriced": true/false, "price_note": "чому ціна вища за бюджет або порожньо", "risks": "ризики й залежності одним-двома реченнями або порожньо", "draft": "текст відгуку або порожньо", "price": "сума з валютою або порожньо", "days": "кількість днів або порожньо"}}"""
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
 
 
 def call_claude(content):
@@ -440,11 +418,7 @@ def parse_answer(text):
     return {"fit": fit, "why": field("why") or "відповідь Claude розібрано частково",
             "analysis": field("analysis"), "win_chance": field("win_chance"), "win_note": field("win_note"),
             "underpriced": bool(re.search(r'"underpriced"\s*:\s*true', text)),
-<<<<<<< HEAD
             "price_note": field("price_note"), "risks": field("risks"), "scope_days": field("scope_days"), "evenings": field("evenings"),
-=======
-            "price_note": field("price_note"), "risks": field("risks"), "scope_days": field("scope_days"),
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
             "draft": field("draft"), "price": field("price"), "days": field("days")}
 
 
@@ -551,16 +525,11 @@ def fmt(p, ai=None, comp=None):
             lines.append(f'🎯 Шанси: {WIN_ICON[wc]} — {e(ai.get("win_note", ""))}')
         if ai.get("analysis"):
             lines.append(f'🔍 Аналіз: {e(ai["analysis"])}')
-<<<<<<< HEAD
         if ai.get("scope_days") or ai.get("evenings"):
             t = f'⏱ Реальний обсяг з AI: ~{e(str(ai.get("scope_days") or "?"))} роб. дн.'
             if ai.get("evenings"):
                 t += f' ≈ {e(str(ai["evenings"]))} твоїх вечорів'
             lines.append(t)
-=======
-        if ai.get("scope_days"):
-            lines.append(f'⏱ Реальний обсяг: ~{e(str(ai["scope_days"]))} дн.')
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
         if ai.get("underpriced"):
             lines.append(f'💸 Бюджет занижений: {e(ai.get("price_note", ""))}')
         if ai.get("risks"):
@@ -773,11 +742,6 @@ def main():
             continue
         try:
             comp = competition(p)
-<<<<<<< HEAD
-=======
-        except FHAuthError:
-            raise
->>>>>>> 320e175 (Competitor analysis before drafts, deeper task analysis, price capped at budget, stale drafts expire)
         except Exception as ex:
             comp = None
             print("competition:", ex)
