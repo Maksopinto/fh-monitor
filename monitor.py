@@ -213,8 +213,10 @@ def competition(p):
         if c["total"] is None:
             c["total"] = len(page_bids)
     if c["total"] is None:
+        # з серверів GitHub сторінка дає 403, а /bids — 404; лишається лічильник ставок з API проєкту
         try:
             c["total"] = int(p["bids"])
+            c["ok"] = True
         except (TypeError, ValueError):
             pass
     c["median"] = _median(c["amounts"])
